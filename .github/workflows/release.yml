@@ -49,11 +49,11 @@ jobs:
             echo "RELEASE_KEYSTORE_BASE64 is empty" >&2
             exit 1
           fi
-          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > release.jks
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > release.p12
 
       - name: Build signed release APK
         env:
-          RELEASE_KEYSTORE_FILE: ${{ github.workspace }}/release.jks
+          RELEASE_KEYSTORE_FILE: ${{ github.workspace }}/release.p12
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}

@@ -11,7 +11,7 @@ koala-decode is a project to transfer music format.
 
 ## support arch
 
-- android arm_x64
+- android universe_x64
 
 ## how to use
 
