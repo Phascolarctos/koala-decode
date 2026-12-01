@@ -5,9 +5,14 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, e.g. v1.0.0'
+        required: true
+        default: 'v1.0.0'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   release:
@@ -15,6 +20,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.version }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid version tag: $TAG (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 25
         uses: actions/setup-java@v6
@@ -57,6 +81,8 @@ jobs:
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_VERSION_NAME: ${{ steps.version.outputs.name }}
+          RELEASE_VERSION_CODE: ${{ steps.version.outputs.code }}
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Verify signing
@@ -65,9 +91,22 @@ jobs:
           APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | head -n 1)"
           "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
 
-      - name: Upload signed release APK
+      - name: Rename APK with version
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "app-release-${{ steps.version.outputs.name }}.apk"
+
+      - name: Upload signed release APK as artifact
         uses: actions/upload-artifact@v7
         with:
-          name: app-release
-          path: app/build/outputs/apk/release/app-release.apk
+          name: app-release-${{ steps.version.outputs.name }}
+          path: app-release-${{ steps.version.outputs.name }}.apk
           if-no-files-found: error
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            "app-release-${{ steps.version.outputs.name }}.apk" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --generate-notes

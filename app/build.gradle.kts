@@ -4,6 +4,8 @@ plugins {
   alias(libs.plugins.kotlin.serialization)
 }
 
+val releaseVersionName = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0"
+val releaseVersionCode = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 1
 val releaseKeystorePath = System.getenv("RELEASE_KEYSTORE_FILE")
 val releaseKeystorePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
 val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")
@@ -22,8 +24,8 @@ android {
     applicationId = "top.monkeyfans.music"
     minSdk = 36
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = releaseVersionCode
+    versionName = releaseVersionName
   }
 
   signingConfigs {
