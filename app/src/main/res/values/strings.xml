@@ -1,3 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">koala-music</string>
+
+    <!-- Page tabs -->
+    <string name="tab_files">文件</string>
+    <string name="tab_music">音乐</string>
+    <string name="tab_records">记录</string>
+
+    <!-- Common actions -->
+    <string name="action_config">配置</string>
+    <string name="action_search">搜索</string>
+    <string name="action_back">返回</string>
+    <string name="action_close">关闭</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_delete">删除</string>
+    <string name="action_add">添加</string>
+    <string name="action_stop">停止</string>
+    <string name="action_select_all">全选</string>
+    <string name="action_decode">解码</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">继续播放</string>
+    <string name="action_next">下一曲</string>
+
+    <!-- Errors -->
+    <string name="error_generic">发生错误</string>
+
+    <!-- Selection -->
+    <string name="selection_count">已选择 %1$d 项</string>
+    <string name="selection_decode">解码选中</string>
+    <string name="selection_delete">删除选中</string>
+
+    <!-- Empty states -->
+    <string name="empty_scanning">正在扫描目录…</string>
+    <string name="empty_no_decoders">所有解码器都已在配置中禁用</string>
+    <string name="empty_no_files">暂无待解码文件，请在配置中添加目录</string>
+    <string name="empty_no_format_files">没有 .%1$s 格式的文件</string>
+    <string name="empty_no_music_files">暂无音乐文件</string>
+    <string name="empty_no_records">暂无命名记录</string>
+    <string name="empty_no_music">暂无音乐</string>
+
+    <!-- File list -->
+    <string name="filter_all">全部</string>
+
+    <!-- Delete confirmation -->
+    <string name="list_separator">、</string>
+    <string name="delete_title">确认删除 %1$d 个%2$s？</string>
+    <string name="delete_target_records">记录</string>
+    <string name="delete_target_files">文件</string>
+    <string name="delete_records_hint">仅删除记录，不会删除实际文件。</string>
+
+    <!-- Configuration panel -->
+    <string name="config_title">配置</string>
+    <string name="config_decoders">解码器</string>
+    <string name="config_source_dirs">源文件目录</string>
+    <string name="config_output_dir">解码输出目录</string>
+    <string name="config_scanning">扫描设置</string>
+    <string name="config_rescan">重新扫描</string>
+    <string name="config_no_source_dirs">未添加</string>
+    <string name="config_remove_dir">移除目录</string>
+    <string name="config_add_source_dir">添加目录</string>
+    <string name="config_no_output_dir">未设置（输出到源文件所在目录）</string>
+    <string name="config_choose_dir">选择目录</string>
+    <string name="config_scanning_hint">递归扫描时会跳过这些目录，文件很多时可以明显加快加载。</string>
+    <string name="config_add_ignored_dir">添加忽略目录</string>
+    <string name="config_ignored_dir_name">目录名</string>
+    <string name="config_ignored_dir_example">例如 Android</string>
+
+    <!-- Search -->
+    <string name="search_files_hint">搜索文件名</string>
+    <string name="search_music_hint">搜索歌名或艺术家</string>
+    <string name="search_records_hint">搜索记录名</string>
+    <string name="search_files_prompt">输入文件名搜索</string>
+    <string name="search_music_prompt">输入歌名或艺术家搜索</string>
+    <string name="search_records_prompt">输入记录名搜索</string>
+    <string name="search_no_files">没有匹配的文件</string>
+    <string name="search_no_music">没有匹配的音乐</string>
+    <string name="search_no_records">没有匹配的记录</string>
+
+    <!-- Records -->
+    <string name="record_success">成功</string>
+    <string name="record_failure">失败</string>
+    <string name="record_output">输出: %1$s</string>
+    <string name="record_decode_failed">解码失败</string>
+
+    <!-- Entry types -->
+    <string name="entry_type_directory">目录</string>
+    <string name="entry_type_file">文件</string>
+
+    <!-- Play mode -->
+    <string name="play_mode_sequential">顺序播放</string>
+    <string name="play_mode_shuffle">随机播放</string>
+    <string name="play_mode_repeat_one">单曲循环</string>
+
+    <!-- Playback notification -->
+    <string name="notification_channel_playback">播放</string>
+    <string name="notification_previous">上一首</string>
+    <string name="notification_pause">暂停</string>
+    <string name="notification_play">播放</string>
+    <string name="notification_next">下一首</string>
+    <string name="notification_close">关闭</string>
 </resources>

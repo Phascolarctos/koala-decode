@@ -2,22 +2,29 @@ package top.monkeyfans.music.data.decoder
 
 import android.content.Context
 import android.net.Uri
+import top.monkeyfans.music.data.model.DecodedMetadata
 import top.monkeyfans.music.data.model.DirectoryEntry
 import top.monkeyfans.music.data.model.MusicTrack
 
 interface MusicDecoder {
-    val name: String
     fun supports(entry: DirectoryEntry): Boolean
-    suspend fun decode(context: Context, treeUri: Uri, entry: DirectoryEntry): DecodeResult
+    suspend fun decode(
+        context: Context,
+        sourceTreeUri: Uri,
+        outputTreeUri: Uri?,
+        entry: DirectoryEntry,
+    ): DecodeResult
 }
 
 data class DecodeResult(
     val track: MusicTrack? = null,
     val outputUri: Uri? = null,
+    /** Number of audio bytes actually written to the output file. */
+    val outputSize: Long? = null,
     val error: Throwable? = null,
-) {
-    val isSuccess: Boolean get() = outputUri != null && error == null
-}
+    /** Saved by the caller in one batch instead of once per file. */
+    val metadata: DecodedMetadata? = null,
+)
 
 object DecoderRegistry {
     private val decoders: List<MusicDecoder> = listOf(NcmDecoder())

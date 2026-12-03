@@ -3,100 +3,256 @@ package top.monkeyfans.music.data.decoder
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import top.monkeyfans.music.AppMessages
+import top.monkeyfans.music.data.model.DecodedMetadata
 import top.monkeyfans.music.data.model.DirectoryEntry
 import top.monkeyfans.music.data.model.MusicTrack
 import java.io.File
+import java.io.InputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.min
 
 class NcmDecoder : MusicDecoder {
-    override val name: String = "NCM → 原始音频"
-
     override fun supports(entry: DirectoryEntry): Boolean =
         entry.name.endsWith(".ncm", ignoreCase = true)
 
     override suspend fun decode(
         context: Context,
-        treeUri: Uri,
+        sourceTreeUri: Uri,
+        outputTreeUri: Uri?,
         entry: DirectoryEntry,
     ): DecodeResult = withContext(Dispatchers.IO) {
+        var createdOutputUri: Uri? = null
         try {
-            val sourceUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.id)
-            val raw = context.contentResolver.openInputStream(sourceUri)?.use { it.readBytes() }
-                ?: return@withContext DecodeResult(error = IllegalArgumentException("无法读取源文件"))
-            if (raw.size < 14 || !raw.isNcm()) {
-                return@withContext DecodeResult(error = IllegalArgumentException("不是有效的 NCM 文件"))
-            }
+            val sourceUri = DocumentsContract.buildDocumentUriUsingTree(sourceTreeUri, entry.id)
+            val input = context.contentResolver.openInputStream(sourceUri)
+                ?: return@withContext DecodeResult(
+                    error = IllegalArgumentException(AppMessages.cannotReadSource),
+                )
 
-            val keyLength = raw.leInt(10)
-            ensureRange(raw.size, 14, keyLength)
-            val keyPlain = aesDecrypt(raw.copyOfRange(14, 14 + keyLength).xor(0x64))
-            if (keyPlain.size <= 17 || !String(keyPlain.copyOfRange(0, 17), Charsets.US_ASCII).equals("neteasecloudmusic", true)) {
-                return@withContext DecodeResult(error = IllegalArgumentException("密钥区校验失败"))
-            }
-            val rc4Key = keyPlain.copyOfRange(17, keyPlain.size)
+            // The audio is streamed in small chunks. Holding the whole file (or a copy of it)
+            // in memory exceeds the heap for large NCM files and crashes the app.
+            input.use { source ->
+                val header = ByteArray(14)
+                if (!source.readFully(header)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.cannotReadSource),
+                    )
+                }
+                if (!header.isNcm()) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.invalidNcm),
+                    )
+                }
 
-            var offset = 14 + keyLength
-            val metaLength = readLength(raw, offset)
-            offset += 4
-            ensureRange(raw.size, offset, metaLength)
-            val metaPlain = aesDecrypt(raw.copyOfRange(offset, offset + metaLength).xor(0x63))
-            val metaJson = parseMeta(metaPlain)
-            offset += metaLength
+                val keyLength = header.leInt(10)
+                if (keyLength <= 0 || keyLength > MAX_SECTION_SIZE) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.invalidKeyLength),
+                    )
+                }
+                val keyData = ByteArray(keyLength)
+                if (!source.readFully(keyData)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.incompleteKey),
+                    )
+                }
+                // XOR 0x64 -> AES-128-ECB (no padding) with CORE_KEY -> manual unpad
+                val keyPlain = aes128ToSlice(keyData.xor(0x64), CORE_KEY)
+                if (keyPlain.size <= 17 || !String(
+                        keyPlain.copyOfRange(0, 17),
+                        Charsets.US_ASCII
+                    ).equals("neteasecloudmusic", true)
+                ) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.keyVerificationFailed),
+                    )
+                }
+                val rc4Key = keyPlain.copyOfRange(17, keyPlain.size)
+                val decryptTable = buildDecryptTable(rc4Key)
 
-            offset += 4
-            offset += 5
-            val coverLength = readLength(raw, offset)
-            offset += 4
-            ensureRange(raw.size, offset, coverLength)
-            val coverBytes = raw.copyOfRange(offset, offset + coverLength)
-            offset += coverLength
+                val lengthBytes = ByteArray(4)
+                if (!source.readFully(lengthBytes)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.missingMetadataLength),
+                    )
+                }
+                val metaLength = lengthBytes.leInt(0)
+                if (metaLength < 0 || metaLength > MAX_SECTION_SIZE) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.invalidMetadataLength),
+                    )
+                }
+                val metaBytes = ByteArray(metaLength)
+                if (!source.readFully(metaBytes)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.incompleteMetadata),
+                    )
+                }
+                val metaJson = parseMeta(metaBytes)
 
-            val audioBytes = rc4(raw.copyOfRange(offset, raw.size), rc4Key)
-            val format = detectFormat(audioBytes, metaJson.optString("format"))
-            val mimeType = when (format) {
-                "flac" -> "audio/flac"
-                "mp3" -> "audio/mpeg"
-                "m4a" -> "audio/mp4"
-                else -> "audio/*"
-            }
-            val separator = entry.id.lastIndexOf('/')
-            val parentId = if (separator >= 0) {
-                entry.id.substring(0, separator)
-            } else {
-                DocumentsContract.getDocumentId(treeUri)
-            }
-            val parentUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-            val outputName = entry.name.substringBeforeLast('.', entry.name) + "." + format
-            val outputUri = DocumentsContract.createDocument(
-                context.contentResolver,
-                parentUri,
-                mimeType,
-                outputName,
-            )
-            if (outputUri == null) {
-                return@withContext DecodeResult(error = IllegalStateException("无法创建输出文件"))
-            }
-            context.contentResolver.openOutputStream(outputUri)?.use { it.write(audioBytes) }
-                ?: return@withContext DecodeResult(error = IllegalStateException("无法写入输出文件"))
+                // After meta: 4 bytes CRC32 + 5 bytes reserved, then the 4-byte cover length.
+                if (!source.skipFully(9)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.incompleteCover),
+                    )
+                }
+                if (!source.readFully(lengthBytes)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.missingCoverLength),
+                    )
+                }
+                val coverLength = lengthBytes.leInt(0)
+                if (coverLength < 0 || coverLength > MAX_SECTION_SIZE) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.invalidCoverLength),
+                    )
+                }
+                val coverBytes = ByteArray(coverLength)
+                if (!source.readFully(coverBytes)) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.incompleteCover),
+                    )
+                }
 
-            val coverUri = saveCover(context, entry.id, coverBytes)
-            val track = MusicTrack(
-                id = entry.id,
-                name = metaJson.optString("musicName").ifBlank { entry.name.substringBeforeLast('.') },
-                artist = parseArtist(metaJson),
-                album = metaJson.optString("album"),
-                format = format,
-                coverUri = coverUri,
-                sourceUri = outputUri,
-            )
-            DecodeResult(track = track, outputUri = outputUri)
+                val buffer = ByteArray(BUFFER_SIZE)
+                var streamOffset = 0
+                val firstRead = source.read(buffer)
+                if (firstRead <= 0) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.emptyAudio),
+                    )
+                }
+                val firstChunk = buffer.copyOf(firstRead)
+                xorInPlace(firstChunk, streamOffset, decryptTable)
+                val format = detectFormat(firstChunk, metaJson.optString("format"))
+                val mimeType = when (format) {
+                    "flac" -> "audio/flac"
+                    "mp3" -> "audio/mpeg"
+                    "m4a" -> "audio/mp4"
+                    else -> "audio/*"
+                }
+                // With an output dir configured, write to its root. Otherwise keep the
+                // decoded file next to its source.
+                val targetTree = outputTreeUri ?: sourceTreeUri
+                val parentId = if (outputTreeUri != null) {
+                    DocumentsContract.getTreeDocumentId(outputTreeUri)
+                } else {
+                    val separator = entry.id.lastIndexOf('/')
+                    if (separator >= 0) {
+                        entry.id.substring(0, separator)
+                    } else {
+                        DocumentsContract.getTreeDocumentId(sourceTreeUri)
+                    }
+                }
+                val parentUri = DocumentsContract.buildChildDocumentsUriUsingTree(targetTree, parentId)
+                val outputName = entry.name.substringBeforeLast('.', entry.name) + "." + format
+                val outputUri = DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parentUri,
+                    mimeType,
+                    outputName,
+                ) ?: return@withContext DecodeResult(
+                    error = IllegalStateException(AppMessages.cannotCreateOutput),
+                )
+                createdOutputUri = outputUri
+                val output = context.contentResolver.openOutputStream(outputUri)
+                    ?: return@withContext DecodeResult(
+                        error = IllegalStateException(AppMessages.cannotWriteOutput),
+                    )
+
+                var writtenBytes = 0L
+                output.use { out ->
+                    out.write(firstChunk)
+                    writtenBytes += firstChunk.size
+                    streamOffset += firstChunk.size
+                    while (true) {
+                        ensureActive()
+                        val read = source.read(buffer)
+                        if (read <= 0) break
+                        xorInPlace(buffer, streamOffset, decryptTable, read)
+                        out.write(buffer, 0, read)
+                        writtenBytes += read
+                        streamOffset += read
+                    }
+                }
+
+                val coverUri = saveCover(context, entry.key, coverBytes)
+                val outputId = runCatching { DocumentsContract.getDocumentId(outputUri) }
+                    .getOrDefault(entry.id)
+                val name = metaJson.optString("musicName").ifBlank { entry.name.substringBeforeLast('.') }
+                val artist = parseArtist(metaJson)
+                val album = metaJson.optString("album")
+                val metadata = DecodedMetadata(
+                    id = outputId,
+                    name = name,
+                    artist = artist,
+                    album = album,
+                    format = format,
+                    coverPath = coverUri?.path,
+                )
+                val track = MusicTrack(
+                    id = outputId,
+                    name = name,
+                    artist = artist,
+                    album = album,
+                    format = format,
+                    coverUri = coverUri,
+                    sourceUri = outputUri,
+                )
+                DecodeResult(
+                    track = track,
+                    outputUri = outputUri,
+                    outputSize = writtenBytes,
+                    metadata = metadata,
+                )
+            }
+        } catch (e: CancellationException) {
+            // Do not leave a half-written output file behind when the user stops.
+            createdOutputUri?.let {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, it) }
+            }
+            throw e
         } catch (e: Exception) {
+            createdOutputUri?.let {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, it) }
+            }
             DecodeResult(error = e)
+        }
+    }
+
+    private fun InputStream.readFully(target: ByteArray): Boolean {
+        var read = 0
+        while (read < target.size) {
+            val count = read(target, read, target.size - read)
+            if (count <= 0) return false
+            read += count
+        }
+        return true
+    }
+
+    private fun InputStream.skipFully(count: Int): Boolean {
+        var remaining = count
+        val buffer = ByteArray(1024)
+        while (remaining > 0) {
+            val read = read(buffer, 0, min(remaining, buffer.size))
+            if (read <= 0) return false
+            remaining -= read
+        }
+        return true
+    }
+
+    /** Decrypt in place; the table index is the 1-based absolute audio-stream offset. */
+    private fun xorInPlace(data: ByteArray, streamOffset: Int, table: IntArray, length: Int = data.size) {
+        for (index in 0 until length) {
+            data[index] = (data[index].toInt() xor table[(streamOffset + index + 1) and 0xff]).toByte()
         }
     }
 
@@ -104,58 +260,76 @@ class NcmDecoder : MusicDecoder {
         val magic = "ctenfdam".toByteArray(Charsets.US_ASCII)
         if (size < magic.size) return false
         return copyOfRange(0, magic.size).contentEquals(magic) ||
-            copyOfRange(0, magic.size).contentEquals("CTENFDAM".toByteArray(Charsets.US_ASCII))
+                copyOfRange(0, magic.size).contentEquals("CTENFDAM".toByteArray(Charsets.US_ASCII))
     }
 
     private fun ByteArray.leInt(offset: Int): Int =
         (this[offset].toInt() and 0xff) or
-            ((this[offset + 1].toInt() and 0xff) shl 8) or
-            ((this[offset + 2].toInt() and 0xff) shl 16) or
-            ((this[offset + 3].toInt() and 0xff) shl 24)
-
-    private fun readLength(data: ByteArray, offset: Int): Int {
-        if (offset + 4 > data.size) return 0
-        return data.leInt(offset).also {
-            if (it < 0 || it > data.size) throw IllegalArgumentException("无效的数据区长度")
-        }
-    }
-
-    private fun ensureRange(total: Int, offset: Int, length: Int) {
-        if (offset < 0 || length < 0 || offset + length > total) {
-            throw IllegalArgumentException("数据区超出文件范围")
-        }
-    }
+                ((this[offset + 1].toInt() and 0xff) shl 8) or
+                ((this[offset + 2].toInt() and 0xff) shl 16) or
+                ((this[offset + 3].toInt() and 0xff) shl 24)
 
     private fun ByteArray.xor(mask: Int): ByteArray = ByteArray(size) { (this[it].toInt() xor mask).toByte() }
 
-    private fun aesDecrypt(data: ByteArray): ByteArray {
+    /** AES-128 ECB without padding, then manual PKCS#7 unpad (mirrors aes128_to_slice + unpad). */
+    private fun aes128ToSlice(data: ByteArray, key: String): ByteArray {
         if (data.isEmpty()) return data
-        val key = SecretKeySpec(AES_KEY.toByteArray(Charsets.US_ASCII), "AES")
-        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, key)
-        return cipher.doFinal(data)
+        if (data.size % 16 != 0) throw IllegalArgumentException(AppMessages.invalidCipherLength)
+        val secretKey = SecretKeySpec(key.toByteArray(Charsets.US_ASCII), "AES")
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secretKey)
+        return unpad(cipher.doFinal(data))
     }
 
-    private fun parseMeta(plain: ByteArray): JSONObject {
-        var text = String(plain, Charsets.UTF_8).trim('\u0000')
-        if (text.length > 6 && text.startsWith("music:", true)) {
-            text = text.substring(6)
+    /** Lenient PKCS#7 removal: invalid padding is returned unchanged. */
+    private fun unpad(data: ByteArray): ByteArray {
+        val pad = data.lastOrNull()?.toInt()?.and(0xff) ?: return data
+        if (pad == 0 || pad > data.size || pad > 16) return data
+        return data.copyOfRange(0, data.size - pad)
+    }
+
+    /** XOR 0x63 -> strip 22-byte prefix -> Base64 -> AES with META_KEY -> strip "music:"/"dj:". */
+    private fun parseMeta(encrypted: ByteArray): JSONObject {
+        if (encrypted.isEmpty()) return JSONObject()
+        val obfuscated = encrypted.xor(0x63)
+        var text = String(obfuscated, Charsets.UTF_8).trim('\u0000').trim()
+        val prefix = "163 key(Don't modify):"
+        if (text.startsWith(prefix, ignoreCase = true)) {
+            text = text.substring(prefix.length)
         }
-        val start = text.indexOf('{')
-        val end = text.lastIndexOf('}')
+        val decoded = try {
+            Base64.decode(text, Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            return JSONObject()
+        }
+        val plain = String(aes128ToSlice(decoded, META_KEY), Charsets.UTF_8).trim('\u0000').trim()
+        var json = plain
+        if (json.startsWith("music:", true)) {
+            json = json.substring(6)
+        } else if (json.startsWith("dj:", true)) {
+            json = json.substring(3)
+        }
+        val start = json.indexOf('{')
+        val end = json.lastIndexOf('}')
         if (start < 0 || end <= start) return JSONObject()
-        return JSONObject(text.substring(start, end + 1))
+        return try {
+            JSONObject(json.substring(start, end + 1))
+        } catch (e: Exception) {
+            JSONObject()
+        }
     }
 
     private fun parseArtist(meta: JSONObject): String {
-        val array = meta.optJSONArray("artist") ?: return "未知歌手"
+        val array = meta.optJSONArray("artist") ?: return AppMessages.unknownArtist
         return buildString {
             for (i in 0 until min(array.length(), 4)) {
-                val item = array.optJSONArray(i) ?: continue
+                // Netease stores artists as [name, id] pairs; some files use plain names.
+                val name = array.optJSONArray(i)?.optString(0) ?: array.optString(i)
+                if (name.isBlank()) continue
                 if (isNotEmpty()) append(" / ")
-                append(item.optString(0))
+                append(name)
             }
-        }.ifBlank { "未知歌手" }
+        }.ifBlank { AppMessages.unknownArtist }
     }
 
     private fun detectFormat(audio: ByteArray, declared: String): String {
@@ -167,36 +341,38 @@ class NcmDecoder : MusicDecoder {
 
     private fun saveCover(context: Context, id: String, bytes: ByteArray): Uri? {
         if (bytes.isEmpty()) return null
-        val file = File(context.cacheDir, "ncm_cover_${id.hashCode()}.img")
+        // filesDir (not cacheDir) so the cover survives cache eviction and restarts.
+        val dir = File(context.applicationContext.filesDir, "covers")
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val file = File(dir, "ncm_cover_${id.hashCode()}.img")
         file.writeBytes(bytes)
         return Uri.fromFile(file)
     }
 
-    private fun rc4(data: ByteArray, key: ByteArray): ByteArray {
-        if (key.isEmpty()) return data
-        val s = IntArray(256) { it }
-        var j = 0
+    /** Mirrors build_decrypt_table: KSA, then a 256-byte lookup indexed by stream offset. */
+    private fun buildDecryptTable(keyData: ByteArray): IntArray {
+        if (keyData.isEmpty()) return IntArray(256) { it }
+        val keyBox = IntArray(256) { it }
+        var lastByte = 0
+        var keyOffset = 0
         for (i in 0 until 256) {
-            j = (j + s[i] + (key[i % key.size].toInt() and 0xff)) and 0xff
-            val tmp = s[i]
-            s[i] = s[j]
-            s[j] = tmp
+            val swap = keyBox[i]
+            val temp = (swap + lastByte + (keyData[keyOffset].toInt() and 0xff)) and 0xff
+            keyOffset++
+            if (keyOffset >= keyData.size) keyOffset = 0
+            keyBox[i] = keyBox[temp]
+            keyBox[temp] = swap
+            lastByte = temp
         }
-        val out = ByteArray(data.size)
-        var i = 0
-        j = 0
-        for (index in data.indices) {
-            i = (i + 1) and 0xff
-            j = (j + s[i]) and 0xff
-            val tmp = s[i]
-            s[i] = s[j]
-            s[j] = tmp
-            out[index] = (data[index].toInt() xor s[(s[i] + s[j]) and 0xff]).toByte()
+        return IntArray(256) { j ->
+            keyBox[(keyBox[j] + keyBox[(keyBox[j] + j) and 0xff]) and 0xff]
         }
-        return out
     }
 
     private companion object {
-        const val AES_KEY = "hzHRAmso5kInbaxW"
+        const val CORE_KEY = "hzHRAmso5kInbaxW"
+        const val META_KEY = "#14ljk_!\\]&0U<'("
+        const val BUFFER_SIZE = 64 * 1024
+        const val MAX_SECTION_SIZE = 16 * 1024 * 1024
     }
 }
