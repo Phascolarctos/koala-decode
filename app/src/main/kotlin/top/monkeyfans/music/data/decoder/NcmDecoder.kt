@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -122,15 +123,32 @@ class NcmDecoder : MusicDecoder {
                     )
                 }
 
+                // Everything before the audio payload. The NCM payload is a 1:1 XOR copy,
+                // so this lets us verify that the decoded bytes were not truncated.
+                val headerBytes = 14 + keyLength + 4 + metaLength + 9 + 4 + coverLength
+                val name = metaJson.optString("musicName")
+                    .ifBlank { entry.name.substringBeforeLast('.') }
+                val artist = parseArtist(metaJson)
+                val album = metaJson.optString("album")
+                val tagFields = AudioTagFields(
+                    title = name,
+                    artist = artist,
+                    album = album,
+                    cover = coverBytes.takeIf { it.isNotEmpty() },
+                )
+
                 val buffer = ByteArray(BUFFER_SIZE)
+                // FLAC metadata (seek table, embedded cover) can exceed 64 KB, so the first
+                // read is larger; streaming afterwards uses the small buffer again.
+                val firstBuffer = ByteArray(FIRST_CHUNK_SIZE)
                 var streamOffset = 0
-                val firstRead = source.read(buffer)
+                val firstRead = source.read(firstBuffer)
                 if (firstRead <= 0) {
                     return@withContext DecodeResult(
                         error = IllegalArgumentException(AppMessages.emptyAudio),
                     )
                 }
-                val firstChunk = buffer.copyOf(firstRead)
+                val firstChunk = firstBuffer.copyOf(firstRead)
                 xorInPlace(firstChunk, streamOffset, decryptTable)
                 val format = detectFormat(firstChunk, metaJson.optString("format"))
                 val mimeType = when (format) {
@@ -138,6 +156,11 @@ class NcmDecoder : MusicDecoder {
                     "mp3" -> "audio/mpeg"
                     "m4a" -> "audio/mp4"
                     else -> "audio/*"
+                }
+                if (format == "flac" && AudioTags.flacInfo(firstChunk) == null) {
+                    return@withContext DecodeResult(
+                        error = IllegalArgumentException(AppMessages.invalidAudio),
+                    )
                 }
                 // With an output dir configured, write to its root. Otherwise keep the
                 // decoded file next to its source.
@@ -169,9 +192,59 @@ class NcmDecoder : MusicDecoder {
                     )
 
                 var writtenBytes = 0L
+                var consumedAudioBytes = 0L
+                var warning: String? = null
                 output.use { out ->
-                    out.write(firstChunk)
-                    writtenBytes += firstChunk.size
+                    when (format) {
+                        "flac" -> {
+                            val header = runCatching {
+                                AudioTags.flacHeaderPrefix(firstChunk, tagFields)
+                            }.getOrNull()
+                            if (header != null) {
+                                out.write(header.prefix)
+                                out.write(
+                                    firstChunk,
+                                    header.audioStart,
+                                    firstChunk.size - header.audioStart,
+                                )
+                                writtenBytes += header.prefix.size +
+                                        (firstChunk.size - header.audioStart)
+                            } else {
+                                Log.w(TAG, "FLAC tags skipped: metadata does not fit the first chunk")
+                                out.write(firstChunk)
+                                writtenBytes += firstChunk.size
+                            }
+                        }
+
+                        "mp3" -> {
+                            val skip = AudioTags.id3v2Size(firstChunk)
+                            val tag = if (skip >= 0) {
+                                runCatching {
+                                    AudioTags.id3Tag(tagFields, null, AudioTags.ID3_TAG_SIZE)
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            if (tag != null) {
+                                out.write(tag)
+                                out.write(firstChunk, skip, firstChunk.size - skip)
+                                writtenBytes += tag.size + (firstChunk.size - skip)
+                            } else if (skip >= 0) {
+                                out.write(firstChunk, skip, firstChunk.size - skip)
+                                writtenBytes += firstChunk.size - skip
+                            } else {
+                                // The source ID3 tag is larger than the first chunk; leave it untouched.
+                                out.write(firstChunk)
+                                writtenBytes += firstChunk.size
+                            }
+                        }
+
+                        else -> {
+                            out.write(firstChunk)
+                            writtenBytes += firstChunk.size
+                        }
+                    }
+                    consumedAudioBytes += firstChunk.size
                     streamOffset += firstChunk.size
                     while (true) {
                         ensureActive()
@@ -180,16 +253,29 @@ class NcmDecoder : MusicDecoder {
                         xorInPlace(buffer, streamOffset, decryptTable, read)
                         out.write(buffer, 0, read)
                         writtenBytes += read
+                        consumedAudioBytes += read
                         streamOffset += read
                     }
                 }
 
+                val expectedAudioBytes = entry.size?.let { it - headerBytes }
+                if (expectedAudioBytes != null && expectedAudioBytes >= 0 &&
+                    expectedAudioBytes != consumedAudioBytes
+                ) {
+                    Log.w(
+                        TAG,
+                        "NCM audio length mismatch: expected $expectedAudioBytes, got $consumedAudioBytes",
+                    )
+                    warning = AppMessages.incompleteAudio
+                }
+
+                // Loudness is measured after the decode batch (see MainScreenViewModel), so the
+                // decode path never re-decodes the file and never rewrites it in place.
+                val gainDb: Double? = null
+
                 val coverUri = saveCover(context, entry.key, coverBytes)
                 val outputId = runCatching { DocumentsContract.getDocumentId(outputUri) }
                     .getOrDefault(entry.id)
-                val name = metaJson.optString("musicName").ifBlank { entry.name.substringBeforeLast('.') }
-                val artist = parseArtist(metaJson)
-                val album = metaJson.optString("album")
                 val metadata = DecodedMetadata(
                     id = outputId,
                     name = name,
@@ -197,6 +283,7 @@ class NcmDecoder : MusicDecoder {
                     album = album,
                     format = format,
                     coverPath = coverUri?.path,
+                    replayGainDb = gainDb,
                 )
                 val track = MusicTrack(
                     id = outputId,
@@ -206,12 +293,14 @@ class NcmDecoder : MusicDecoder {
                     format = format,
                     coverUri = coverUri,
                     sourceUri = outputUri,
+                    replayGainDb = gainDb,
                 )
                 DecodeResult(
                     track = track,
                     outputUri = outputUri,
                     outputSize = writtenBytes,
                     metadata = metadata,
+                    warning = warning,
                 )
             }
         } catch (e: CancellationException) {
@@ -320,7 +409,8 @@ class NcmDecoder : MusicDecoder {
     }
 
     private fun parseArtist(meta: JSONObject): String {
-        val array = meta.optJSONArray("artist") ?: return AppMessages.unknownArtist
+        val array = meta.optJSONArray("artist")
+            ?: return meta.optString("artist").ifBlank { AppMessages.unknownArtist }
         return buildString {
             for (i in 0 until min(array.length(), 4)) {
                 // Netease stores artists as [name, id] pairs; some files use plain names.
@@ -370,9 +460,11 @@ class NcmDecoder : MusicDecoder {
     }
 
     private companion object {
+        const val TAG = "NcmDecoder"
         const val CORE_KEY = "hzHRAmso5kInbaxW"
         const val META_KEY = "#14ljk_!\\]&0U<'("
         const val BUFFER_SIZE = 64 * 1024
+        const val FIRST_CHUNK_SIZE = 4 * 1024 * 1024
         const val MAX_SECTION_SIZE = 16 * 1024 * 1024
     }
 }

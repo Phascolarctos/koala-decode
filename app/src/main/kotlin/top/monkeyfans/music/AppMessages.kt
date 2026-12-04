@@ -29,6 +29,8 @@ internal object AppMessages {
     const val missingCoverLength = "封面长度缺失"
     const val invalidCoverLength = "封面长度无效"
     const val emptyAudio = "音频数据为空"
+    const val invalidAudio = "音频数据无效或已损坏"
+    const val incompleteAudio = "音频长度与文件记录不一致，可能不完整"
     const val cannotCreateOutput = "无法创建输出文件"
     const val cannotWriteOutput = "无法写入输出文件"
     const val invalidCipherLength = "密文长度不是 16 的倍数"

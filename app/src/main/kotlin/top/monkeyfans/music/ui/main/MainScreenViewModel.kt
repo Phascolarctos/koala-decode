@@ -1,54 +1,47 @@
 package top.monkeyfans.music.ui.main
 
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.AudioAttributes
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.media.MediaMetadata
-import android.media.MediaPlayer
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import android.provider.DocumentsContract
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import top.monkeyfans.music.AppMessages
-import top.monkeyfans.music.MainActivity
 import top.monkeyfans.music.data.DataRepository
 import top.monkeyfans.music.data.decoder.DecodeResult
 import top.monkeyfans.music.data.decoder.DecoderRegistry
+import top.monkeyfans.music.data.decoder.LoudnessAnalyzer
 import top.monkeyfans.music.data.model.DecodedMetadata
 import top.monkeyfans.music.data.model.DirectoryEntry
 import top.monkeyfans.music.data.model.MusicTrack
 import top.monkeyfans.music.data.model.RenameRecord
-import top.monkeyfans.music.playback.PlaybackBridge
-import top.monkeyfans.music.playback.PlaybackNotificationState
+import top.monkeyfans.music.playback.PlayerHolder
 import top.monkeyfans.music.playback.PlaybackService
 import java.io.File
-import kotlin.random.Random
+import kotlin.math.pow
 
 /** Formats the app can actually decode. QQKG has no decoder yet, so it stays hidden. */
 internal val supportedFormats: List<String> = listOf("NCM")
@@ -88,27 +81,6 @@ data class HomeUiState(
     val records: List<RenameRecord> = emptyList(),
 )
 
-/**
- * Index of the track to play next. Shuffle picks a different row; RepeatOne only repeats
- * on automatic advance, while a manual next always moves on.
- */
-private fun HomeUiState.pickNextIndex(manual: Boolean): Int {
-    val size = tracks.size
-    if (size == 0) return 0
-    val current = playerTrackIndex.coerceIn(0, size - 1)
-    if (size <= 1) return 0
-    return when {
-        playMode == PlayMode.Shuffle -> {
-            var next = current
-            while (next == current) next = Random.nextInt(size)
-            next
-        }
-
-        !manual && playMode == PlayMode.RepeatOne -> current
-        else -> (current + 1) % size
-    }
-}
-
 /** Uppercase extension of an encoded file, matching the ids stored in `enabledFormats`. */
 private fun DirectoryEntry.formatKey(): String =
     name.substringAfterLast('.', "").uppercase()
@@ -116,38 +88,18 @@ private fun DirectoryEntry.formatKey(): String =
 private fun DirectoryEntry.formatEnabled(enabledFormats: Set<String>): Boolean =
     formatKey() in enabledFormats
 
-/** Previous row, mirroring [pickNextIndex]; shuffle picks a different random track. */
-private fun HomeUiState.pickPreviousIndex(): Int {
-    val size = tracks.size
-    if (size <= 1) return 0
-    val current = playerTrackIndex.coerceIn(0, size - 1)
-    return if (playMode == PlayMode.Shuffle) {
-        var previous = current
-        while (previous == current) previous = Random.nextInt(size)
-        previous
-    } else {
-        (current - 1 + size) % size
-    }
-}
-
+@androidx.annotation.OptIn(UnstableApi::class)
 class MainScreenViewModel(private val dataRepository: DataRepository) : ViewModel() {
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
     private var decodeJob: Job? = null
+    private var loudnessJob: Job? = null
     private var lastListingsSignature: Int? = null
     private var lastForegroundCheck = System.currentTimeMillis()
-    private var progressJob: Job? = null
-    private var notificationSuppressed = false
-    private var artworkUri: Uri? = null
-    private var artworkBitmap: Bitmap? = null
-    private var mediaPlayer: MediaPlayer? = null
-    private var preparedTrackId: String? = null
-    private var playbackAppContext: Context? = null
-    private var audioManager: AudioManager? = null
-    private var audioAttributes: AudioAttributes? = null
-    private var focusRequest: AudioFocusRequest? = null
-    private var mediaSession: MediaSession? = null
-    private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var player: Player? = null
+    private var sharedPlayer: Player? = null
+    private var playerListener: Player.Listener? = null
+    private val playerMutex = Mutex()
 
     init {
         viewModelScope.launch {
@@ -170,9 +122,9 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
                 )
             }
             val snapshotFresh = snapshot != null &&
-                snapshot.savedAt > 0 &&
-                System.currentTimeMillis() - snapshot.savedAt < SNAPSHOT_TRUST_MS &&
-                (snapshot.files.isNotEmpty() || snapshot.tracks.isNotEmpty())
+                    snapshot.savedAt > 0 &&
+                    System.currentTimeMillis() - snapshot.savedAt < SNAPSHOT_TRUST_MS &&
+                    (snapshot.files.isNotEmpty() || snapshot.tracks.isNotEmpty())
             if (!snapshotFresh) {
                 if (snapshot == null) paintFromIndex()
                 refresh()
@@ -528,6 +480,7 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
 
     fun onCancelDecode() {
         decodeJob?.cancel()
+        loudnessJob?.cancel()
         decodeJob = null
         _uiState.value = _uiState.value.copy(isDecoding = false, decodeDone = 0, decodeTotal = 0)
     }
@@ -535,6 +488,7 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
     /** Decodes up to [DECODE_CONCURRENCY] files at once, collecting results on the main thread. */
     private fun startDecode(entries: List<DirectoryEntry>, outputDir: Uri?, appContext: Context) {
         decodeJob?.cancel()
+        loudnessJob?.cancel()
         decodeJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
                 isDecoding = true,
@@ -581,6 +535,7 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
             var failures = 0
             val pending = mutableListOf<Pair<DirectoryEntry, DecodeResult>>()
             val completedMetadata = mutableListOf<DecodedMetadata>()
+            val analyzed = mutableListOf<Triple<Uri, DecodedMetadata, MusicTrack>>()
             var lastFlush = System.currentTimeMillis()
             try {
                 for ((entry, result) in results) {
@@ -588,6 +543,12 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
                     if (result.error != null) failures++
                     result.metadata?.let { completedMetadata += it }
                     pending += entry to result
+                    val metadata = result.metadata
+                    val track = result.track
+                    val outputUri = result.outputUri
+                    if (metadata != null && track != null && outputUri != null) {
+                        analyzed += Triple(outputUri, metadata, track)
+                    }
                     val now = System.currentTimeMillis()
                     if (pending.size >= DECODE_FLUSH_SIZE || now - lastFlush >= DECODE_FLUSH_MS) {
                         _uiState.value = _uiState.value.withDecodedBatch(pending, done)
@@ -620,6 +581,34 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
                 },
             )
             decodeJob = null
+
+            // Loudness is measured after the batch so decoding itself stays fast. A single
+            // background loop also keeps MediaCodec usage predictable.
+            loudnessJob = viewModelScope.launch(Dispatchers.IO) {
+                for ((uri, metadata, track) in analyzed) {
+                    ensureActive()
+                    val gain = LoudnessAnalyzer.analyze(appContext, uri)?.gainDb ?: continue
+                    dataRepository.saveDecodedMetadata(listOf(metadata.copy(replayGainDb = gain)))
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { state ->
+                            state.copy(
+                                tracks = state.tracks.map {
+                                    if (it.id == track.id) it.copy(replayGainDb = gain) else it
+                                },
+                            )
+                        }
+                        val current = _uiState.value.tracks
+                            .getOrNull(_uiState.value.playerTrackIndex)
+                        if (current?.id == track.id) {
+                            sharedPlayer?.volume = replayGainVolume(gain)
+                        }
+                    }
+                }
+                dataRepository.saveSnapshot(
+                    _uiState.value.files,
+                    _uiState.value.tracks,
+                )
+            }
         }
     }
 
@@ -632,8 +621,10 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
         val newTracks = tracks.toMutableList()
         val newRecords = records.toMutableList()
         var firstError = error
+        var firstWarning: String? = null
         for ((entry, result) in results) {
             val resultError = result.error
+            if (firstWarning == null) firstWarning = result.warning
             val track = result.track
             val now = System.currentTimeMillis()
             val oldFormat = entry.name.substringAfterLast('.', "").uppercase()
@@ -681,7 +672,7 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
             tracks = newTracks.distinctBy { it.id },
             records = newRecords,
             decodeDone = done,
-            error = firstError,
+            error = firstError ?: firstWarning?.let { IllegalStateException(it) },
         )
     }
 
@@ -700,36 +691,41 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
             pausePlayback()
             return
         }
-        val player = mediaPlayer
-        if (player != null && preparedTrackId == track.id) {
-            try {
-                notificationSuppressed = false
-                requestAudioFocus()
-                player.start()
-                _uiState.value = state.copy(isPlaying = true)
-                updateSessionPlaybackState(true)
-                updatePlaybackNotification(track, true)
-                startProgressUpdates()
-                return
-            } catch (e: Exception) {
-                // Fall through and re-prepare.
-            }
+        val current = player
+        if (current != null && current.playbackState != Player.STATE_IDLE &&
+            current.currentMediaItem?.mediaId == track.id
+        ) {
+            current.play()
+            _uiState.value = state.copy(isPlaying = true)
+            return
         }
         startPlayback(context.applicationContext, track)
     }
 
     fun onNextTrack(context: Context) {
+        val current = player
+        if (current != null && current.mediaItemCount > 1) {
+            current.seekToNextMediaItem()
+            current.play()
+            return
+        }
         val state = _uiState.value
         if (state.tracks.isEmpty()) return
-        val next = state.pickNextIndex(manual = true)
+        val next = (state.playerTrackIndex + 1) % state.tracks.size
         _uiState.value = state.copy(playerTrackIndex = next)
         startPlayback(context.applicationContext, state.tracks[next])
     }
 
     fun onPreviousTrack(context: Context) {
+        val current = player
+        if (current != null && current.mediaItemCount > 1) {
+            current.seekToPreviousMediaItem()
+            current.play()
+            return
+        }
         val state = _uiState.value
         if (state.tracks.isEmpty()) return
-        val previous = state.pickPreviousIndex()
+        val previous = (state.playerTrackIndex - 1 + state.tracks.size) % state.tracks.size
         _uiState.value = state.copy(playerTrackIndex = previous)
         startPlayback(context.applicationContext, state.tracks[previous])
     }
@@ -739,312 +735,140 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
         val modes = PlayMode.entries
         val next = modes[(state.playMode.ordinal + 1) % modes.size]
         _uiState.value = state.copy(playMode = next)
+        sharedPlayer?.let { applyPlayMode(it, next) }
         viewModelScope.launch { dataRepository.setPlayMode(next.name) }
     }
 
+    /**
+     * Starts [track]. The whole library list becomes the player queue, so repeat, shuffle and the
+     * media session's next/previous controls follow the same order as the mini player.
+     */
     private fun startPlayback(appContext: Context, track: MusicTrack) {
-        try {
-            notificationSuppressed = false
-            ensureAudioRouting(appContext)
-            val player = mediaPlayer ?: MediaPlayer().also { created ->
-                mediaPlayer = created
-                created.setOnPreparedListener { prepared ->
-                    val currentTrack = _uiState.value.tracks.getOrNull(_uiState.value.playerTrackIndex)
-                    if (currentTrack != null) {
-                        updateSessionMetadata(currentTrack, prepared.duration.toLong())
-                    }
-                    updateSessionPlaybackState(_uiState.value.isPlaying)
-                    if (_uiState.value.isPlaying) prepared.start()
-                }
-                created.setOnCompletionListener {
-                    val state = _uiState.value
-                    val context = playbackAppContext
-                    if (context == null || state.tracks.isEmpty()) {
-                        _uiState.value = state.copy(isPlaying = false)
-                        stopProgressUpdates()
-                        updateSessionPlaybackState(false)
-                        updatePlaybackNotification(null, false)
-                    } else {
-                        val next = state.pickNextIndex(manual = false)
-                        val nextTrack = state.tracks.getOrNull(next)
-                        if (nextTrack == null) {
-                            _uiState.value = state.copy(isPlaying = false)
-                            stopProgressUpdates()
-                            updateSessionPlaybackState(false)
-                            updatePlaybackNotification(null, false)
-                        } else {
-                            _uiState.value = state.copy(playerTrackIndex = next)
-                            startPlayback(context, nextTrack)
-                        }
-                    }
-                }
-                created.setOnErrorListener { _, _, _ ->
-                    _uiState.value = _uiState.value.copy(
-                        isPlaying = false,
-                        error = IllegalStateException(AppMessages.playbackFailed),
-                    )
-                    updateSessionPlaybackState(false)
-                    stopProgressUpdates()
-                    updatePlaybackNotification(null, false)
-                    true
+        viewModelScope.launch {
+            try {
+                val exo = ensurePlayer(appContext)
+                val shared = sharedPlayer ?: exo
+                val state = _uiState.value
+                val tracks = state.tracks
+                if (tracks.isEmpty()) return@launch
+                val index = tracks.indexOfFirst { it.id == track.id }
+                    .takeIf { it >= 0 }
+                    ?: state.playerTrackIndex.coerceIn(0, (tracks.size - 1).coerceAtLeast(0))
+                applyPlayMode(shared, state.playMode)
+                shared.volume = replayGainVolume(track.replayGainDb)
+                exo.setMediaItems(tracks.map { it.toMediaItem() }, index, 0L)
+                exo.prepare()
+                exo.play()
+                _uiState.value = _uiState.value.copy(
+                    playerTrackIndex = index,
+                    isPlaying = true,
+                    hasActiveTrack = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainScreenViewModel", "start playback failed", e)
+                _uiState.value = _uiState.value.copy(isPlaying = false, error = e)
+            }
+        }
+    }
+
+    /**
+     * The player is a process-wide instance shared with [PlaybackService], so the media session
+     * publishes exactly what this view model plays. Volume, repeat and shuffle stay on the shared
+     * player because they are audio properties, not session transport commands.
+     */
+    private suspend fun ensurePlayer(context: Context): Player = playerMutex.withLock {
+        player?.let { return it }
+        val appContext = context.applicationContext
+        val shared = PlayerHolder.player(appContext)
+        sharedPlayer = shared
+        // The session service only publishes the system media card once a controller is connected.
+        val controller = PlayerHolder.connect(appContext)
+        val created = if (controller != null &&
+            controller.isCommandAvailable(Player.COMMAND_SET_MEDIA_ITEM)
+        ) {
+            controller
+        } else {
+            if (controller != null) {
+                Log.w("MainScreenViewModel", "controller cannot set media items, using player")
+            }
+            shared
+        }
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val state = _uiState.value
+                val index = state.tracks.indexOfFirst { it.id == mediaItem?.mediaId }
+                shared.volume = replayGainVolume(state.tracks.getOrNull(index)?.replayGainDb)
+                if (index >= 0 && index != state.playerTrackIndex) {
+                    _uiState.value = state.copy(playerTrackIndex = index)
                 }
             }
-            player.reset()
-            audioAttributes?.let(player::setAudioAttributes)
-            requestAudioFocus()
-            preparedTrackId = null
-            player.setDataSource(appContext, track.sourceUri)
-            player.prepareAsync()
-            preparedTrackId = track.id
-            applyBluetoothPriority()
-            updateSessionMetadata(track)
-            updateSessionPlaybackState(true)
-            _uiState.value = _uiState.value.copy(isPlaying = true, hasActiveTrack = true)
-            updatePlaybackNotification(track, true)
-            startProgressUpdates()
-        } catch (e: Exception) {
-            _uiState.value = _uiState.value.copy(isPlaying = false, error = e)
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val state = _uiState.value
+                if (state.isPlaying == isPlaying) return
+                _uiState.value = state.copy(isPlaying = isPlaying)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    _uiState.value = _uiState.value.copy(isPlaying = false)
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                Log.e(
+                    "MainScreenViewModel",
+                    "playback failed: ${error.errorCodeName} ${error.message}",
+                    error,
+                )
+                _uiState.value = _uiState.value.copy(
+                    isPlaying = false,
+                    error = IllegalStateException(AppMessages.playbackFailed),
+                )
+            }
+        }
+        created.addListener(listener)
+        playerListener = listener
+        player = created
+        // Starting the service creates the MediaSession behind the system media card.
+        runCatching { appContext.startService(Intent(appContext, PlaybackService::class.java)) }
+            .onFailure { Log.w("MainScreenViewModel", "media session service start failed", it) }
+        return created
+    }
+
+    /** ExoPlayer owns the queue, so the play mode maps directly onto repeat and shuffle. */
+    private fun applyPlayMode(active: Player, mode: PlayMode) {
+        when (mode) {
+            PlayMode.Sequential -> {
+                active.shuffleModeEnabled = false
+                active.repeatMode = Player.REPEAT_MODE_ALL
+            }
+
+            PlayMode.Shuffle -> {
+                active.shuffleModeEnabled = true
+                active.repeatMode = Player.REPEAT_MODE_ALL
+            }
+
+            PlayMode.RepeatOne -> {
+                active.shuffleModeEnabled = false
+                active.repeatMode = Player.REPEAT_MODE_ONE
+            }
         }
     }
 
     private fun pausePlayback() {
-        try {
-            mediaPlayer?.pause()
-        } catch (e: Exception) {
-            // Player may already be released.
-        }
+        runCatching { player?.pause() }
         _uiState.value = _uiState.value.copy(isPlaying = false)
-        stopProgressUpdates()
-        updateSessionPlaybackState(false)
-        updatePlaybackNotification(null, false)
-    }
-
-    private fun resumePlayback() {
-        val context = playbackAppContext ?: return
-        if (_uiState.value.isPlaying) return
-        onTogglePlay(context)
-    }
-
-    /** Dismisses the media card (close button) and pauses playback. */
-    private fun stopPlaybackForNotification() {
-        notificationSuppressed = true
-        runCatching { mediaPlayer?.pause() }
-        _uiState.value = _uiState.value.copy(isPlaying = false)
-        stopProgressUpdates()
-        updateSessionPlaybackState(false)
-    }
-
-    /** Media routing, audio focus and a session for Bluetooth headset controls. */
-    private fun ensureAudioRouting(appContext: Context) {
-        if (playbackAppContext != null) return
-        playbackAppContext = appContext
-
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        audioAttributes = attrs
-
-        val manager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        audioManager = manager
-
-        focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attrs)
-            .setOnAudioFocusChangeListener { change ->
-                if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                ) {
-                    pausePlayback()
-                }
-            }
-            .build()
-
-        val session = MediaSession(appContext, "koala-decode").also { mediaSession = it }
-        session.setSessionActivity(
-            PendingIntent.getActivity(
-                appContext,
-                0,
-                Intent(appContext, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                },
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            ),
-        )
-        session.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() {
-                resumePlayback()
-            }
-
-            override fun onPause() {
-                pausePlayback()
-            }
-
-            override fun onSkipToPrevious() {
-                playbackAppContext?.let { onPreviousTrack(it) }
-            }
-
-            override fun onSkipToNext() {
-                playbackAppContext?.let { onNextTrack(it) }
-            }
-
-            override fun onSeekTo(pos: Long) {
-                runCatching { mediaPlayer?.seekTo(pos.toInt()) }
-                updateSessionPlaybackState(_uiState.value.isPlaying)
-            }
-
-            override fun onStop() {
-                stopPlaybackForNotification()
-            }
-        })
-        session.isActive = true
-        PlaybackBridge.onTogglePlay = { playbackAppContext?.let { onTogglePlay(it) } }
-        PlaybackBridge.onPrevious = { playbackAppContext?.let { onPreviousTrack(it) } }
-        PlaybackBridge.onNext = { playbackAppContext?.let { onNextTrack(it) } }
-        PlaybackBridge.onStop = { stopPlaybackForNotification() }
-
-        val callback = object : AudioDeviceCallback() {
-            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-                if (addedDevices.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }) {
-                    applyBluetoothPriority()
-                }
-            }
-
-            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                if (removedDevices.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }) {
-                    // BT headset gone: pause instead of blasting through the speaker.
-                    pausePlayback()
-                    applyBluetoothPriority()
-                }
-            }
-        }
-        audioDeviceCallback = callback
-        manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
-    }
-
-    /** Prefer an A2DP Bluetooth sink, falling back to system routing when it is gone. */
-    private fun applyBluetoothPriority() {
-        val manager = audioManager ?: return
-        val player = mediaPlayer ?: return
-        val bluetooth = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-        runCatching { player.setPreferredDevice(bluetooth) }
-    }
-
-    private fun requestAudioFocus() {
-        val manager = audioManager ?: return
-        val request = focusRequest ?: return
-        manager.requestAudioFocus(request)
-    }
-
-    private fun updateSessionMetadata(track: MusicTrack, durationMs: Long? = null) {
-        val builder = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, track.name)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, track.artist)
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, track.album)
-        if (durationMs != null && durationMs > 0) {
-            builder.putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
-        }
-        artworkFor(track.coverUri)?.let { art ->
-            builder.putBitmap(MediaMetadata.METADATA_KEY_ART, art)
-            builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
-        }
-        mediaSession?.setMetadata(builder.build())
-    }
-
-    /** Small downsampled cover for the media card, cached per URI. */
-    private fun artworkFor(uri: Uri?): Bitmap? {
-        val path = uri?.path ?: return null
-        if (uri == artworkUri) return artworkBitmap
-        val bitmap = runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, bounds)
-            var sample = 1
-            while (bounds.outWidth > 0 && bounds.outWidth / (sample * 2) >= ARTWORK_TARGET_PX) {
-                sample *= 2
-            }
-            BitmapFactory.decodeFile(
-                path,
-                BitmapFactory.Options().apply { inSampleSize = sample },
-            )
-        }.getOrNull()
-        artworkUri = uri
-        artworkBitmap = bitmap
-        return bitmap
-    }
-
-    private fun updateSessionPlaybackState(playing: Boolean) {
-        val session = mediaSession ?: return
-        val position = runCatching {
-            mediaPlayer?.currentPosition?.toLong() ?: 0L
-        }.getOrDefault(0L)
-        session.setPlaybackState(
-            PlaybackState.Builder()
-                .setActions(
-                    PlaybackState.ACTION_PLAY or
-                            PlaybackState.ACTION_PAUSE or
-                            PlaybackState.ACTION_PLAY_PAUSE or
-                            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-                            PlaybackState.ACTION_SKIP_TO_NEXT or
-                            PlaybackState.ACTION_SEEK_TO or
-                            PlaybackState.ACTION_STOP
-                )
-                .setState(
-                    if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                    position,
-                    if (playing) 1f else 0f,
-                )
-                .build(),
-        )
-    }
-
-    /** Keeps the media card's progress in sync while playing. */
-    private fun startProgressUpdates() {
-        progressJob?.cancel()
-        progressJob = viewModelScope.launch {
-            while (isActive) {
-                updateSessionPlaybackState(_uiState.value.isPlaying)
-                delay(500L)
-            }
-        }
-    }
-
-    private fun stopProgressUpdates() {
-        progressJob?.cancel()
-        progressJob = null
-    }
-
-    /** Mirrors the current playback state into the media notification. */
-    private fun updatePlaybackNotification(track: MusicTrack?, playing: Boolean) {
-        if (notificationSuppressed) return
-        val context = playbackAppContext ?: return
-        val resolved = track ?: _uiState.value.tracks.getOrNull(_uiState.value.playerTrackIndex)
-        PlaybackService.update(
-            context,
-            PlaybackNotificationState(
-                title = resolved?.name ?: AppMessages.emptyMusic,
-                artist = resolved?.artist.orEmpty(),
-                isPlaying = playing,
-                hasTrack = resolved != null,
-                coverPath = resolved?.coverUri?.path,
-                sessionToken = mediaSession?.sessionToken,
-            ),
-        )
     }
 
     override fun onCleared() {
-        mediaPlayer?.release()
-        mediaPlayer = null
-        audioManager?.let { manager ->
-            focusRequest?.let { manager.abandonAudioFocusRequest(it) }
-            audioDeviceCallback?.let { manager.unregisterAudioDeviceCallback(it) }
-        }
-        mediaSession?.release()
-        mediaSession = null
-        PlaybackBridge.onTogglePlay = null
-        PlaybackBridge.onPrevious = null
-        PlaybackBridge.onNext = null
-        PlaybackBridge.onStop = null
-        playbackAppContext?.let { PlaybackService.stop(it) }
+        // The player and its session outlive this view model, so only the listener is dropped.
+        playerListener?.let { listener -> player?.removeListener(listener) }
+        playerListener = null
+        player = null
+        sharedPlayer = null
         super.onCleared()
     }
 
@@ -1075,8 +899,44 @@ class MainScreenViewModel(private val dataRepository: DataRepository) : ViewMode
                     entry.treeUri ?: Uri.EMPTY,
                     entry.id,
                 ),
+                replayGainDb = known?.replayGainDb,
             )
         }
+}
+
+/** ReplayGain is attenuation only, so the linear volume never exceeds one. */
+private fun replayGainVolume(db: Double?): Float =
+    if (db == null || db >= 0.0) 1f else 10.0.pow(db / 20.0).toFloat().coerceIn(0f, 1f)
+
+/** SAF document URIs have no reliable extension, so the extractor needs the MIME type. */
+private fun audioMimeType(format: String): String? = when (format.lowercase()) {
+    "flac" -> MimeTypes.AUDIO_FLAC
+    "mp3" -> MimeTypes.AUDIO_MPEG
+    "m4a" -> MimeTypes.AUDIO_MP4
+    else -> null
+}
+
+/**
+ * The media session reads title, artist and artwork from the item metadata, so the system media
+ * card needs no extra notification bookkeeping.
+ */
+private fun MusicTrack.toMediaItem(): MediaItem {
+    val mimeType = audioMimeType(format)
+    return MediaItem.Builder()
+        .setUri(sourceUri)
+        .setMediaId(id)
+        .apply { if (mimeType != null) setMimeType(mimeType) }
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(name)
+                .setArtist(artist)
+                .setAlbumTitle(album.ifBlank { null })
+                .setArtworkUri(coverUri)
+                .setIsPlayable(true)
+                .setIsBrowsable(false)
+                .build(),
+        )
+        .build()
 }
 
 private const val DECODE_CONCURRENCY = 3
@@ -1084,4 +944,3 @@ private const val DECODE_FLUSH_SIZE = 16
 private const val DECODE_FLUSH_MS = 120L
 private const val SNAPSHOT_TRUST_MS = 10 * 60_000L
 private const val FOREGROUND_REFRESH_MS = 5 * 60_000L
-private const val ARTWORK_TARGET_PX = 256

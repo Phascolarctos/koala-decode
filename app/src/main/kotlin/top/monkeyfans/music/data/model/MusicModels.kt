@@ -10,6 +10,7 @@ data class MusicTrack(
     val format: String,
     val coverUri: Uri?,
     val sourceUri: Uri,
+    val replayGainDb: Double? = null,
 )
 
 data class RenameRecord(
@@ -35,4 +36,5 @@ data class DecodedMetadata(
     val album: String,
     val format: String,
     val coverPath: String?,
+    val replayGainDb: Double? = null,
 )

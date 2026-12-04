@@ -19,11 +19,13 @@ interface MusicDecoder {
 data class DecodeResult(
     val track: MusicTrack? = null,
     val outputUri: Uri? = null,
-    /** Number of audio bytes actually written to the output file. */
+    /** Number of bytes actually written to the output file, including container tags. */
     val outputSize: Long? = null,
     val error: Throwable? = null,
     /** Saved by the caller in one batch instead of once per file. */
     val metadata: DecodedMetadata? = null,
+    /** Non-fatal integrity problem, e.g. the source size does not match the decrypted length. */
+    val warning: String? = null,
 )
 
 object DecoderRegistry {

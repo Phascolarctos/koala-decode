@@ -26,6 +26,9 @@ android {
     targetSdk = 36
     versionCode = releaseVersionCode
     versionName = releaseVersionName
+    ndk {
+      abiFilters += listOf("arm64-v8a", "x86_64")
+    }
   }
 
   signingConfigs {
@@ -42,7 +45,8 @@ android {
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       if (hasReleaseSigning) {
         signingConfig = signingConfigs.getByName("release")
@@ -64,6 +68,9 @@ android {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
+    jniLibs {
+      keepDebugSymbols += "**/libandroidx.graphics.path.so"
+    }
   }
 }
 
@@ -80,6 +87,10 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
+
+  // Playback
+  implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.session)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)

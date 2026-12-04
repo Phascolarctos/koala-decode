@@ -147,6 +147,7 @@ private fun MusicTrack.toJson(): JSONObject = JSONObject().apply {
     put("format", format)
     put("coverUri", coverUri?.toString() ?: JSONObject.NULL)
     put("sourceUri", sourceUri.toString())
+    put("replayGainDb", replayGainDb ?: JSONObject.NULL)
 }
 
 private fun JSONObject.toTrack(): MusicTrack {
@@ -160,6 +161,11 @@ private fun JSONObject.toTrack(): MusicTrack {
         format = optString("format"),
         coverUri = optString("coverUri").takeIf { it.isNotBlank() }?.let(Uri::parse),
         sourceUri = Uri.parse(source),
+        replayGainDb = if (has("replayGainDb") && !isNull("replayGainDb")) {
+            optDouble("replayGainDb")
+        } else {
+            null
+        },
     )
 }
 
@@ -201,10 +207,10 @@ internal class TreeScanner(
                             childDirs += entry.id
                             val prev = previous?.dirs?.get(entry.id)
                             val canReuse = previous != null &&
-                                prev != null &&
-                                prev.name == entry.name &&
-                                entry.lastModifiedTime != null && entry.lastModifiedTime > 0 &&
-                                prev.lastModified == entry.lastModifiedTime
+                                    prev != null &&
+                                    prev.name == entry.name &&
+                                    entry.lastModifiedTime != null && entry.lastModifiedTime > 0 &&
+                                    prev.lastModified == entry.lastModifiedTime
                             if (canReuse) {
                                 copySubtree(previous!!, entry.id, dirs, filesByParent, visited)
                             } else if (visited.add(entry.id)) {

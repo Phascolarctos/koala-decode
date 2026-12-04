@@ -143,6 +143,11 @@ internal class DecodedMetadataStore(private val context: Context) {
                     album = item.optString("album"),
                     format = item.optString("format"),
                     coverPath = item.optString("coverPath").takeIf { it.isNotBlank() },
+                    replayGainDb = if (item.has("replayGainDb") && !item.isNull("replayGainDb")) {
+                        item.optDouble("replayGainDb")
+                    } else {
+                        null
+                    },
                 )
             }
         } catch (e: Exception) {
@@ -166,6 +171,7 @@ internal class DecodedMetadataStore(private val context: Context) {
                     put("album", item.album)
                     put("format", item.format)
                     put("coverPath", item.coverPath ?: "")
+                    put("replayGainDb", item.replayGainDb ?: JSONObject.NULL)
                 },
             )
         }

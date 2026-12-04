@@ -1,6 +1,7 @@
 package top.monkeyfans.music
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
+import top.monkeyfans.music.playback.PlaybackService
 import top.monkeyfans.music.ui.theme.NcmDecodeTheme
 
 class MainActivity : ComponentActivity() {
@@ -20,6 +22,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Creating the session up front keeps the system media card bound to this app even when
+        // playback only starts later.
+        runCatching { startService(Intent(this, PlaybackService::class.java)) }
 
         requestNotificationPermission()
         enableEdgeToEdge()
